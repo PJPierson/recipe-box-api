@@ -44,6 +44,35 @@ def recipe_to_dict(row):
 def hello():
     return jsonify({"message": "Recipe Box API", "recipes": "/recipes"})
 
+@app.post("/login")
+def login_user():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "a JSON body is required"}), 400
+
+    username = data.get("username")
+    password = data.get("password")
+
+    if (
+        not isinstance(username, str) or not username.strip()
+        or not isinstance(password, str) or not password
+    ):
+        return jsonify({"error": "username and password are required"}), 400
+
+    username = username.strip()
+    row = get_db().execute(
+        "SELECT id, username, password_hash FROM users WHERE username = ?",
+        (username,),
+    ).fetchone()
+
+    if row is None or not check_password_hash(row["password_hash"], password):
+        return jsonify({"error": "Invalid credentials"}), 401
+
+    return jsonify({
+        "id": row["id"],
+        "username": row["username"],
+    }), 200
+
 
 @app.get("/recipes")
 def list_recipes():
