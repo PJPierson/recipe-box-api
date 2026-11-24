@@ -38,6 +38,27 @@ def recipe_to_dict(row):
         "is_public": bool(row["is_public"]),
     }
 
+def get_authenticated_user_id():
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return None, (jsonify({"error": "Missing or invalid Authorization header"}), 401)
+
+    token = auth_header.removeprefix("Bearer ").strip()
+    try:
+        payload = jwt.decode(
+            token,
+            app.config["JWT_SECRET_KEY"],
+            algorithms=["HS256"],
+        )
+    except jwt.PyJWTError:
+        return None, (jsonify({"error": "Invalid token"}), 401)
+
+    user_id = payload.get("sub")
+    if not user_id:
+        return None, (jsonify({"error": "Invalid token"}), 401)
+
+    return user_id, None
+
 
 @app.get("/")
 def hello():
@@ -111,23 +132,9 @@ def get_recipe(recipe_id):
 
 @app.post("/recipes")
 def create_recipe():
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        return jsonify({"error": "Missing or invalid Authorization header"}), 401
-
-    token = auth_header.removeprefix("Bearer ").strip()
-    try:
-        payload = jwt.decode(
-            token,
-            app.config["JWT_SECRET_KEY"],
-            algorithms=["HS256"],
-        )
-    except jwt.PyJWTError:
-        return jsonify({"error": "Invalid token"}), 401
-
-    user_id = payload.get("sub")
-    if not user_id:
-        return jsonify({"error": "Invalid token"}), 401
+    user_id, auth_error = get_authenticated_user_id()
+    if auth_error:
+        return auth_error
 
     data = request.get_json(silent=True)
     if not data or not data.get("title") or not data.get("ingredients"):
@@ -153,6 +160,67 @@ def create_recipe():
         "SELECT * FROM recipes WHERE id = ?", (cur.lastrowid,)
     ).fetchone()
     return jsonify(recipe_to_dict(row)), 201
+
+@app.patch("/recipes/<int:recipe_id>")
+def update_recipe(recipe_id):
+    user_id, auth_error = get_authenticated_user_id()
+    if auth_error:
+        return auth_error
+
+    data = request.get_json(silent=True)
+    if not data:
+        return jsonify({"error": "a JSON body is required"}), 400
+
+    fields, values = [], []
+    for column in ("title", "ingredients", "instructions"):
+        if column in data:
+            fields.append(f"{column} = ?")
+            values.append(data[column])
+    if "is_public" in data:
+        fields.append("is_public = ?")
+        values.append(1 if data["is_public"] else 0)
+    if not fields:
+        return jsonify({"error": "nothing to update"}), 400
+
+    values.append(recipe_id)
+    db = get_db()
+    try:
+        cur = db.execute(
+            f"UPDATE recipes SET {', '.join(fields)} WHERE id = ?", values
+        )
+        db.commit()
+    except sqlite3.IntegrityError:
+        return jsonify({"error": "a recipe with that title already exists"}), 409
+
+    if cur.rowcount == 0:
+        return jsonify({"error": "recipe not found"}), 404
+
+    row = db.execute(
+        "SELECT * FROM recipes WHERE id = ?", (recipe_id,)
+    ).fetchone()
+    return jsonify(recipe_to_dict(row))
+
+
+@app.delete("/recipes/<int:recipe_id>")
+def delete_recipe(recipe_id):
+    user_id, auth_error = get_authenticated_user_id()
+    if auth_error:
+        return auth_error
+
+    db = get_db()
+    cur = db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
+    db.commit()
+    if cur.rowcount == 0:
+        return jsonify({"error": "recipe not found"}), 404
+    return "", 204
+
+
+def user_to_dict(row):
+    return {
+        "id": row["id"],
+        "username": row["username"],
+        "email": row["email"],
+    }
 
 @app.post("/register")
 @app.post("/users")
