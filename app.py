@@ -1,6 +1,7 @@
 import os
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 
 import jwt
 from dotenv import load_dotenv
@@ -72,6 +73,34 @@ def get_authenticated_user():
         role = "user"
 
     return user_id, role, None
+
+def owner_or_admin_required(get_resource_owner):
+    def decorator(route_func):
+        @wraps(route_func)
+        def wrapper(*args, **kwargs):
+            user_id, role, auth_error = get_authenticated_user()
+            if auth_error:
+                return auth_error
+
+            resource_id = kwargs.get("recipe_id")
+            db = get_db()
+
+            owner_id = get_resource_owner(resource_id, db)
+            if owner_id is None:
+                return jsonify({"error": "recipe not found"}), 404
+
+            if owner_id != user_id and role != "admin":
+                return jsonify({"error": "Forbidden"}), 403
+
+            return route_func(*args, **kwargs)
+        return wrapper
+    return decorator
+
+def get_recipe_owner(recipe_id, db):
+    row = db.execute(
+        "SELECT owner_id FROM recipes WHERE id = ?", (recipe_id,)
+    ).fetchone()
+    return row["owner_id"] if row else None
 
 @app.get("/")
 def hello():
@@ -185,21 +214,8 @@ def create_recipe():
     return jsonify(recipe_to_dict(row)), 201
 
 @app.patch("/recipes/<int:recipe_id>")
+@owner_or_admin_required(get_recipe_owner)
 def update_recipe(recipe_id):
-    user_id, role, auth_error = get_authenticated_user()
-    if auth_error:
-        return auth_error
-
-    db = get_db()
-    existing = db.execute(
-        "SELECT id, owner_id FROM recipes WHERE id = ?", (recipe_id,)
-    ).fetchone()
-    if existing is None:
-        return jsonify({"error": "recipe not found"}), 404
-
-    if existing["owner_id"] != user_id and role != "admin":
-        return jsonify({"error": "Forbidden"}), 403
-
     data = request.get_json(silent=True)
     if not data:
         return jsonify({"error": "a JSON body is required"}), 400
@@ -216,6 +232,7 @@ def update_recipe(recipe_id):
         return jsonify({"error": "nothing to update"}), 400
 
     values.append(recipe_id)
+    db = get_db()
     try:
         db.execute(
             f"UPDATE recipes SET {', '.join(fields)} WHERE id = ?", values
@@ -231,21 +248,9 @@ def update_recipe(recipe_id):
 
 
 @app.delete("/recipes/<int:recipe_id>")
+@owner_or_admin_required(get_recipe_owner)
 def delete_recipe(recipe_id):
-    user_id, role, auth_error = get_authenticated_user()
-    if auth_error:
-        return auth_error
-
     db = get_db()
-    existing = db.execute(
-        "SELECT id, owner_id FROM recipes WHERE id = ?", (recipe_id,)
-    ).fetchone()
-    if existing is None:
-        return jsonify({"error": "recipe not found"}), 404
-
-    if existing["owner_id"] != user_id and role != "admin":
-        return jsonify({"error": "Forbidden"}), 403
-
     db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
     db.commit()
     return "", 204
