@@ -36,12 +36,13 @@ def recipe_to_dict(row):
         "ingredients": row["ingredients"],
         "instructions": row["instructions"],
         "is_public": bool(row["is_public"]),
+        "owner_id": row["owner_id"],
     }
 
-def get_authenticated_user_id():
+def get_authenticated_user():
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
-        return None, (jsonify({"error": "Missing or invalid Authorization header"}), 401)
+        return None, None, (jsonify({"error": "Missing or invalid Authorization header"}), 401)
 
     token = auth_header.removeprefix("Bearer ").strip()
     try:
@@ -50,15 +51,27 @@ def get_authenticated_user_id():
             app.config["JWT_SECRET_KEY"],
             algorithms=["HS256"],
         )
-    except jwt.PyJWTError:
-        return None, (jsonify({"error": "Invalid token"}), 401)
+    except jwt.ExpiredSignatureError:
+        return None, None, (jsonify({"error": "Token has expired, please log in again"}), 401)
+    except jwt.InvalidTokenError:
+        return None, None, (jsonify({"error": "Invalid token"}), 401)
 
-    user_id = payload.get("sub")
-    if not user_id:
-        return None, (jsonify({"error": "Invalid token"}), 401)
+    sub = payload.get("sub")
+    role = payload.get("role")
 
-    return user_id, None
+    if not sub:
+        return None, None, (jsonify({"error": "Invalid token"}), 401)
 
+    try:
+        user_id = int(sub)
+    except (TypeError, ValueError):
+        return None, None, (jsonify({"error": "Invalid token"}), 401)
+
+    # If somehow role missing, treat as ordinary user
+    if role is None:
+        role = "user"
+
+    return user_id, role, None
 
 @app.get("/")
 def hello():
@@ -81,20 +94,21 @@ def login_user():
 
     username = username.strip()
     row = get_db().execute(
-        "SELECT id, username, password_hash FROM users WHERE username = ?",
+        "SELECT id, username, password_hash, role FROM users WHERE username = ?",
         (username,),
     ).fetchone()
 
     if row is None or not check_password_hash(row["password_hash"], password):
         return jsonify({"error": "Invalid credentials"}), 401
 
-    # ✅ Success: issue JWT
     user_id = row["id"]
     username = row["username"]
+    role = row["role"]
 
     payload = {
         "sub": str(user_id),
         "username": username,
+        "role": role,
         "exp": datetime.now(UTC) + timedelta(hours=1),
     }
 
@@ -109,9 +123,9 @@ def login_user():
         "user": {
             "id": user_id,
             "username": username,
+            "role": role,
         },
     }), 200
-
 
 
 @app.get("/recipes")
@@ -127,12 +141,20 @@ def get_recipe(recipe_id):
     ).fetchone()
     if row is None:
         return jsonify({"error": "recipe not found"}), 404
-    return jsonify(recipe_to_dict(row))
+
+    if not row["is_public"]:
+        user_id, role, auth_error = get_authenticated_user()
+        if auth_error:
+            return auth_error
+        if user_id != row["owner_id"] and role != "admin":
+            return jsonify({"error": "Forbidden"}), 403
+
+    return jsonify(recipe_to_dict(row)), 200
 
 
 @app.post("/recipes")
 def create_recipe():
-    user_id, auth_error = get_authenticated_user_id()
+    user_id, role, auth_error = get_authenticated_user()
     if auth_error:
         return auth_error
 
@@ -143,13 +165,14 @@ def create_recipe():
     db = get_db()
     try:
         cur = db.execute(
-            "INSERT INTO recipes (title, ingredients, instructions, is_public)"
-            " VALUES (?, ?, ?, ?)",
+            "INSERT INTO recipes (title, ingredients, instructions, is_public, owner_id)"
+            " VALUES (?, ?, ?, ?, ?)",
             (
                 data["title"],
                 data["ingredients"],
                 data.get("instructions", ""),
                 1 if data.get("is_public", True) else 0,
+                user_id,
             ),
         )
         db.commit()
@@ -163,9 +186,19 @@ def create_recipe():
 
 @app.patch("/recipes/<int:recipe_id>")
 def update_recipe(recipe_id):
-    user_id, auth_error = get_authenticated_user_id()
+    user_id, role, auth_error = get_authenticated_user()
     if auth_error:
         return auth_error
+
+    db = get_db()
+    existing = db.execute(
+        "SELECT id, owner_id FROM recipes WHERE id = ?", (recipe_id,)
+    ).fetchone()
+    if existing is None:
+        return jsonify({"error": "recipe not found"}), 404
+
+    if existing["owner_id"] != user_id and role != "admin":
+        return jsonify({"error": "Forbidden"}), 403
 
     data = request.get_json(silent=True)
     if not data:
@@ -183,35 +216,38 @@ def update_recipe(recipe_id):
         return jsonify({"error": "nothing to update"}), 400
 
     values.append(recipe_id)
-    db = get_db()
     try:
-        cur = db.execute(
+        db.execute(
             f"UPDATE recipes SET {', '.join(fields)} WHERE id = ?", values
         )
         db.commit()
     except sqlite3.IntegrityError:
         return jsonify({"error": "a recipe with that title already exists"}), 409
 
-    if cur.rowcount == 0:
-        return jsonify({"error": "recipe not found"}), 404
-
     row = db.execute(
         "SELECT * FROM recipes WHERE id = ?", (recipe_id,)
     ).fetchone()
-    return jsonify(recipe_to_dict(row))
+    return jsonify(recipe_to_dict(row)), 200
 
 
 @app.delete("/recipes/<int:recipe_id>")
 def delete_recipe(recipe_id):
-    user_id, auth_error = get_authenticated_user_id()
+    user_id, role, auth_error = get_authenticated_user()
     if auth_error:
         return auth_error
 
     db = get_db()
-    cur = db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
-    db.commit()
-    if cur.rowcount == 0:
+    existing = db.execute(
+        "SELECT id, owner_id FROM recipes WHERE id = ?", (recipe_id,)
+    ).fetchone()
+    if existing is None:
         return jsonify({"error": "recipe not found"}), 404
+
+    if existing["owner_id"] != user_id and role != "admin":
+        return jsonify({"error": "Forbidden"}), 403
+
+    db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
+    db.commit()
     return "", 204
 
 
